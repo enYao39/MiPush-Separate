@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">MiPush Separate</string>
+    <string name="app_description">Keep MiPush notifications grouped by their source app</string>
+</resources>

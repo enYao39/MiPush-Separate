@@ -1,0 +1,11 @@
+.gradle/
+build/
+local.properties
+*.iml
+.audit/
+本机Android开发环境参考.md
+README_local.md
+/investigations/
+logs/
+docs/MiPush分组验证总结.md
+docs/本机Android开发环境参考.md

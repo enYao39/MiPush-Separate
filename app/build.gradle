@@ -1,0 +1,39 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.enyao.mipushseparate'
+    compileSdk 36
+    buildToolsVersion '36.0.0'
+
+    defaultConfig {
+        applicationId 'com.enyao.mipushseparate'
+        minSdk 23
+        targetSdk 35
+        versionCode 5
+        versionName '2.0.3-api102'
+    }
+
+    buildTypes {
+        debug {
+            minifyEnabled false
+        }
+        release {
+            minifyEnabled false
+            // This is a personal LSPosed module; use the local debug key so the release
+            // artifact is directly installable without requiring a private signing key.
+            signingConfig signingConfigs.debug
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+
+}
+
+dependencies {
+    compileOnly 'io.github.libxposed:api:102.0.0'
+}
