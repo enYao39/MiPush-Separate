@@ -1,0 +1,9 @@
+<resources>
+    <color name="page">#FAFAFA</color>
+    <color name="card">#F5F5F5</color>
+    <color name="hero">#BBDEFB</color>
+    <color name="hero_text">#0D47A1</color>
+    <color name="main_text">#1C1B1F</color>
+    <color name="secondary_text">#49454F</color>
+    <color name="divider">#CAC4D0</color>
+</resources>

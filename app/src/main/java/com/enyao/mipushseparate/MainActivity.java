@@ -10,6 +10,14 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.os.Build;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.transition.AutoTransition;
+import android.transition.TransitionManager;
+import android.transition.TransitionSet;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.widget.ImageView;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -42,9 +50,14 @@ public final class MainActivity extends Activity {
     };
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
+    private Bundle expandedCategories = new Bundle();
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (savedInstanceState != null && savedInstanceState.containsKey("categories")) {
+            expandedCategories = savedInstanceState.getBundle("categories");
+        }
         createChannel();
         applyLauncherIconVisibility(getModulePreferences().getBoolean(
                 PREF_HIDE_LAUNCHER_ICON, false));
@@ -52,53 +65,177 @@ public final class MainActivity extends Activity {
     }
 
     private View createContentView() {
-        int padding = dp(20);
-        LinearLayout content = new LinearLayout(this);
-        content.setOrientation(LinearLayout.VERTICAL);
-        content.setPadding(padding, padding, padding, padding);
+        LinearLayout content = column();
+        content.setPadding(dp(16), dp(12), dp(16), dp(32));
 
-        TextView title = new TextView(this);
-        title.setText("MiPush Separate");
-        title.setTextSize(22);
-        content.addView(title, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout hero = new LinearLayout(this);
+        hero.setGravity(Gravity.CENTER_VERTICAL);
+        hero.setPadding(dp(20), dp(20), dp(20), dp(20));
+        hero.setBackground(shape(R.color.hero, 28));
+        ImageView icon = new ImageView(this);
+        icon.setImageResource(R.drawable.ic_module);
+        hero.addView(icon, new LinearLayout.LayoutParams(dp(68), dp(68)));
+        LinearLayout intro = column();
+        LinearLayout.LayoutParams introParams = new LinearLayout.LayoutParams(0, -2, 1);
+        introParams.setMarginStart(dp(16));
+        hero.addView(intro, introParams);
+        TextView name = label(getString(R.string.app_name), 24, R.color.hero_text);
+        name.setTypeface(null, Typeface.BOLD);
+        intro.addView(name);
+        intro.addView(label(getString(R.string.hero_summary), 14, R.color.hero_text),
+                withTopMargin(4));
+        content.addView(hero);
 
-        TextView description = new TextView(this);
-        description.setText("API 102 模块测试\n\n"
-                + "点击发送后会生成两组模拟 MiPush 通知：\n"
-                + "• source.alpha：3 条，应保持同一分组\n"
-                + "• source.beta：3 条，应保持另一分组\n\n"
-                + "两组测试通知使用不同的 smallIcon，便于同时检查通知栏收起状态的两个 summary 图标。\n\n"
-                + "测试通知使用与最终 MiPush 路径相同的 target_package 元数据和 GroupHelper 分组回调，"
-                + "但发布者仍是本模块自身，仅用于本地验证，不会修改 MiPushFramework。请先在 LSPosed "
-                + "启用本模块并勾选 System Framework 和 System UI，然后重启设备。首次使用需要允许通知权限。");
-        description.setTextSize(16);
-        content.addView(description, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout tests = category(content, "tests", R.string.tests_title, R.string.tests_summary);
+        tests.addView(label(getString(R.string.tests_help), 14, R.color.secondary_text));
+        addAction(tests, R.string.send_now, this::sendTestNotifications);
+        addAction(tests, R.string.send_staggered, this::sendStaggeredTestNotifications);
+        addAction(tests, R.string.clear_tests, this::clearTestNotifications);
 
-        Button send = new Button(this);
-        send.setText("发送 2 个来源各 3 条测试通知");
-        send.setOnClickListener(v -> sendTestNotifications());
-        content.addView(send, buttonLayoutParams());
+        addLauncherIconSetting(category(content, "launcher",
+                R.string.launcher_title, R.string.launcher_summary));
 
-        Button staggered = new Button(this);
-        staggered.setText("分时发送测试（间隔 2.5 秒）");
-        staggered.setOnClickListener(v -> sendStaggeredTestNotifications());
-        content.addView(staggered, buttonLayoutParams());
+        LinearLayout diagnostics = category(content, "diagnostics",
+                R.string.diagnostics_title, R.string.diagnostics_summary);
+        ModuleApplication application = (ModuleApplication) getApplication();
+        Switch debug = new Switch(this);
+        debug.setMinHeight(dp(48));
+        debug.setText(R.string.debug_logging);
+        debug.setChecked(application.isDebugLoggingEnabled());
+        debug.setOnCheckedChangeListener((view, checked) ->
+                application.setDebugLoggingEnabled(checked));
+        diagnostics.addView(debug);
 
-        Button clear = new Button(this);
-        clear.setText("清除测试通知");
-        clear.setOnClickListener(v -> {
-            mainHandler.removeCallbacksAndMessages(null);
-            getNotificationManager().cancelAll();
+        LinearLayout about = column();
+        about.setBackground(shape(R.color.card, 28));
+        about.setPadding(dp(20), dp(18), dp(20), dp(10));
+        about.addView(label(getString(R.string.about_title), 16, R.color.main_text));
+        try {
+            String version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+            about.addView(label(getString(R.string.version_value, version), 14,
+                    R.color.secondary_text), withTopMargin(10));
+        } catch (PackageManager.NameNotFoundException ignored) {
+            // Leave the version row absent if package metadata is unavailable.
+        }
+        content.addView(about, withTopMargin(14));
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setBackgroundColor(getColor(R.color.page));
+        scroll.setFillViewport(true);
+        scroll.addView(content);
+        return scroll;
+    }
+
+    private LinearLayout category(LinearLayout content, String key, int title, int summary) {
+        LinearLayout card = column();
+        card.setBackground(shape(R.color.card, 28));
+        card.setClipToOutline(true);
+        content.addView(card, withTopMargin(14));
+
+        LinearLayout header = new LinearLayout(this);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setPadding(dp(20), dp(18), dp(20), dp(18));
+        TypedValue selectable = new TypedValue();
+        if (getTheme().resolveAttribute(android.R.attr.selectableItemBackground, selectable, true)) {
+            header.setBackgroundResource(selectable.resourceId);
+        }
+        card.addView(header);
+        LinearLayout labels = column();
+        header.addView(labels, new LinearLayout.LayoutParams(0, -2, 1));
+        TextView heading = label(getString(title), 16, R.color.main_text);
+        heading.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        labels.addView(heading);
+        labels.addView(label(getString(summary), 14, R.color.secondary_text), withTopMargin(4));
+        ImageView arrow = new ImageView(this);
+        arrow.setImageResource(R.drawable.ic_expand);
+        arrow.setColorFilter(getColor(R.color.secondary_text));
+        LinearLayout.LayoutParams arrowParams = new LinearLayout.LayoutParams(dp(24), dp(24));
+        arrowParams.setMarginStart(dp(12));
+        header.addView(arrow, arrowParams);
+
+        LinearLayout body = column();
+        View divider = new View(this);
+        divider.setBackgroundColor(getColor(R.color.divider));
+        body.addView(divider, new LinearLayout.LayoutParams(-1, dp(1)));
+        body.setPadding(dp(20), 0, dp(20), dp(16));
+        LinearLayout settings = column();
+        body.addView(settings, withTopMargin(12));
+        card.addView(body);
+        boolean expanded = expandedCategories.getBoolean(key);
+        body.setVisibility(expanded ? View.VISIBLE : View.GONE);
+        arrow.setRotation(expanded ? 180 : 0);
+        header.setContentDescription(getString(expanded ? R.string.collapse : R.string.expand,
+                getString(title), getString(summary)));
+        header.setOnClickListener(view -> {
+            boolean open = !expandedCategories.getBoolean(key);
+            expandedCategories.putBoolean(key, open);
+            AutoTransition transition = new AutoTransition();
+            transition.setOrdering(TransitionSet.ORDERING_TOGETHER);
+            transition.setDuration(open ? 240 : 200);
+            TransitionManager.beginDelayedTransition(content, transition);
+            body.setVisibility(open ? View.VISIBLE : View.GONE);
+            arrow.animate().rotation(open ? 180 : 0).setDuration(220).start();
+            header.setContentDescription(getString(open ? R.string.collapse : R.string.expand,
+                    getString(title), getString(summary)));
         });
-        content.addView(clear, buttonLayoutParams());
+        return settings;
+    }
 
-        addLauncherIconSetting(content);
+    private LinearLayout column() {
+        LinearLayout layout = new LinearLayout(this);
+        layout.setOrientation(LinearLayout.VERTICAL);
+        return layout;
+    }
 
-        ScrollView scrollView = new ScrollView(this);
-        scrollView.addView(content);
-        return scrollView;
+    private GradientDrawable shape(int color, int radius) {
+        GradientDrawable background = new GradientDrawable();
+        background.setColor(getColor(color));
+        background.setCornerRadius(dp(radius));
+        return background;
+    }
+
+    private TextView label(String value, int size, int color) {
+        TextView view = new TextView(this);
+        view.setText(value);
+        view.setTextSize(size);
+        view.setTextColor(getColor(color));
+        return view;
+    }
+
+    private LinearLayout.LayoutParams withTopMargin(int margin) {
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
+        params.topMargin = dp(margin);
+        return params;
+    }
+
+    private void addAction(LinearLayout content, int title, Runnable action) {
+        Button button = new Button(this);
+        button.setText(title);
+        button.setAllCaps(false);
+        button.setOnClickListener(view -> action.run());
+        content.addView(button, withTopMargin(8));
+    }
+
+    private void clearTestNotifications() {
+        mainHandler.removeCallbacksAndMessages(null);
+        NotificationManager manager = getNotificationManager();
+        for (String source : TEST_SOURCES) {
+            for (int index = 0; index < 3; index++) {
+                manager.cancel(notificationIdForSource(source, index));
+            }
+        }
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        state.putBundle("categories", expandedCategories);
+    }
+
+    @Override
+    protected void onDestroy() {
+        mainHandler.removeCallbacksAndMessages(null);
+        super.onDestroy();
     }
 
     private LinearLayout.LayoutParams buttonLayoutParams() {
@@ -115,8 +252,8 @@ public final class MainActivity extends Activity {
             return;
         }
 
+        clearTestNotifications();
         NotificationManager manager = getNotificationManager();
-        manager.cancelAll();
         postSourceNotifications(manager, TEST_SOURCES[0]);
         postSourceNotifications(manager, TEST_SOURCES[1]);
     }
@@ -128,9 +265,8 @@ public final class MainActivity extends Activity {
             return;
         }
 
+        clearTestNotifications();
         NotificationManager manager = getNotificationManager();
-        manager.cancelAll();
-        mainHandler.removeCallbacksAndMessages(null);
         String[] sources = {
                 TEST_SOURCES[0], TEST_SOURCES[1], TEST_SOURCES[0],
                 TEST_SOURCES[1], TEST_SOURCES[0], TEST_SOURCES[1]
@@ -195,43 +331,30 @@ public final class MainActivity extends Activity {
     }
 
     private void addLauncherIconSetting(LinearLayout content) {
-        TextView heading = new TextView(this);
-        heading.setText("应用显示选项");
-        heading.setTextSize(17);
-        content.addView(heading, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        TextView hint = new TextView(this);
-        hint.setText("隐藏后不会影响 LSPosed Hook 或通知功能；如需再次打开本页面，"
-                + "可使用 adb 直接启动 MainActivity，再关闭此开关。");
-        hint.setTextSize(14);
-        content.addView(hint, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
         boolean hidden = getModulePreferences().getBoolean(PREF_HIDE_LAUNCHER_ICON, false);
         Switch hideSwitch = new Switch(this);
-        hideSwitch.setText("在 Launcher 中隐藏应用图标");
+        hideSwitch.setText(R.string.hide_launcher);
         hideSwitch.setChecked(hidden);
         content.addView(hideSwitch, buttonLayoutParams());
 
-        TextView status = new TextView(this);
-        status.setText(hidden ? "当前：已隐藏" : "当前：显示");
-        status.setTextSize(14);
-        content.addView(status, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
+        TextView status = label("", 14, R.color.secondary_text);
+        content.addView(status, withTopMargin(4));
+        boolean[] restoring = {false};
         hideSwitch.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            if (restoring[0]) {
+                return;
+            }
             try {
                 applyLauncherIconVisibility(isChecked);
                 getModulePreferences().edit()
                         .putBoolean(PREF_HIDE_LAUNCHER_ICON, isChecked)
                         .apply();
-                status.setText(isChecked
-                        ? "已隐藏 Launcher 图标；模块功能仍在运行。"
-                        : "已显示 Launcher 图标。");
-            } catch (Throwable throwable) {
+                status.setText("");
+            } catch (RuntimeException error) {
+                restoring[0] = true;
                 hideSwitch.setChecked(!isChecked);
-                status.setText("修改 Launcher 图标失败：" + throwable.getClass().getSimpleName());
+                restoring[0] = false;
+                status.setText(R.string.launcher_error);
             }
         });
     }

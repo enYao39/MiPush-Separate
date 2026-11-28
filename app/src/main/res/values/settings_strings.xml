@@ -1,0 +1,20 @@
+<resources>
+    <string name="hero_summary">Group MiPush notifications by source app</string>
+    <string name="tests_title">Notification tests</string>
+    <string name="tests_summary">Check groups and status bar icons with two simulated sources</string>
+    <string name="tests_help">Enable System Framework and System UI in LSPosed and allow notifications. Each simulated source sends three notifications.</string>
+    <string name="send_now">Send together</string>
+    <string name="send_staggered">Send 2.5 seconds apart</string>
+    <string name="clear_tests">Clear test notifications</string>
+    <string name="launcher_title">Home screen</string>
+    <string name="launcher_summary">Manage the launcher icon. Settings remain available in LSPosed.</string>
+    <string name="hide_launcher">Hide launcher icon</string>
+    <string name="launcher_error">Could not change launcher icon visibility</string>
+    <string name="about_title">Module info</string>
+    <string name="version_value">Version %1$s</string>
+    <string name="expand">Expand %1$s. %2$s</string>
+    <string name="collapse">Collapse %1$s. %2$s</string>
+    <string name="diagnostics_title">Diagnostics</string>
+    <string name="diagnostics_summary">Control LSPosed module logging</string>
+    <string name="debug_logging">Include debug and info logs</string>
+</resources>

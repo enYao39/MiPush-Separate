@@ -1,0 +1,20 @@
+<resources>
+    <string name="hero_summary">按来源应用整理 MiPush 通知</string>
+    <string name="tests_title">通知测试</string>
+    <string name="tests_summary">模拟两个来源，检查分组和状态栏图标</string>
+    <string name="tests_help">在 LSPosed 启用 System Framework 和 System UI，并允许本模块发送通知。每个模拟来源发送 3 条。</string>
+    <string name="send_now">同时发送</string>
+    <string name="send_staggered">分时发送（间隔 2.5 秒）</string>
+    <string name="clear_tests">清除测试通知</string>
+    <string name="launcher_title">桌面入口</string>
+    <string name="launcher_summary">管理桌面图标，设置页仍可从 LSPosed 打开</string>
+    <string name="hide_launcher">隐藏桌面图标</string>
+    <string name="launcher_error">无法更改桌面图标</string>
+    <string name="about_title">模块信息</string>
+    <string name="version_value">版本 %1$s</string>
+    <string name="expand">展开 %1$s。%2$s</string>
+    <string name="collapse">收起 %1$s。%2$s</string>
+    <string name="diagnostics_title">诊断</string>
+    <string name="diagnostics_summary">控制 LSPosed 模块日志等级</string>
+    <string name="debug_logging">输出调试和信息日志</string>
+</resources>

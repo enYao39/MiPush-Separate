@@ -2,6 +2,7 @@ package com.enyao.mipushseparate;
 
 import android.app.Notification;
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.graphics.drawable.Icon;
@@ -55,16 +56,29 @@ public final class MainHook extends XposedModule {
     private static final int APP_GROUP_SUMMARY_ID_PREFIX = 0x5a000000;
 
     private boolean serverHooksInstalled;
+    private SharedPreferences loggingPreferences;
+    private volatile boolean debugLogging;
+    private final SharedPreferences.OnSharedPreferenceChangeListener loggingListener =
+            (preferences, key) -> debugLogging =
+                    preferences.getBoolean(ModuleApplication.DEBUG_LOGGING, false);
     private boolean systemUiHooksInstalled;
     private final Map<String, SourceGroupState> sourceGroups = new HashMap<>();
     private final Map<String, Icon> sourceAppIcons = new HashMap<>();
     private final Set<String> sourceAppIconMisses = new HashSet<>();
     private final Map<String, String> sourceIconOwners = new HashMap<>();
+    private static final Map<Class<?>, Field[]> iconInfoFields = new HashMap<>();
     private final ThreadLocal<ArrayDeque<AppSummaryCandidate>> appSummaryCandidates =
             ThreadLocal.withInitial(ArrayDeque::new);
 
     @Override
     public void onModuleLoaded(ModuleLoadedParam param) {
+        try {
+            loggingPreferences = getRemotePreferences(ModuleApplication.LOG_PREFS);
+            loggingPreferences.registerOnSharedPreferenceChangeListener(loggingListener);
+            debugLogging = loggingPreferences.getBoolean(ModuleApplication.DEBUG_LOGGING, false);
+        } catch (RuntimeException error) {
+            log(Log.WARN, "Logging preferences unavailable", error);
+        }
         log(Log.INFO, "loaded API=" + getApiVersion() + " process=" + param.getProcessName()
                 + " systemServer=" + param.isSystemServer());
     }
@@ -282,31 +296,31 @@ public final class MainHook extends XposedModule {
 
     private static List<?> prioritizeMiPushIcons(List<?> original) {
         List<Object> prioritized = null;
-        for (int i = 0; i < original.size(); i++) {
-            Object item = original.get(i);
-            if (!isMiPushIconInfo(item)) {
-                continue;
+        List<Object> deferred = null;
+        int firstOrdinary = -1;
+        int index = 0;
+        for (Object item : original) {
+            if (isMiPushIconInfo(item)) {
+                // Allocate only when a priority icon must move ahead of another icon.
+                if (prioritized == null && firstOrdinary >= 0) {
+                    prioritized = new ArrayList<>(original.size());
+                    prioritized.addAll(original.subList(0, firstOrdinary));
+                    deferred = new ArrayList<>(original.subList(firstOrdinary, index));
+                }
+                if (prioritized != null) {
+                    prioritized.add(item);
+                }
+            } else if (prioritized != null) {
+                deferred.add(item);
+            } else if (firstOrdinary < 0) {
+                firstOrdinary = index;
             }
-            if (prioritized == null) {
-                prioritized = new ArrayList<>(original.size());
-                prioritized.addAll(original.subList(0, i));
-            }
+            index++;
         }
         if (prioritized == null) {
             return original;
         }
-
-        prioritized.clear();
-        for (Object item : original) {
-            if (isMiPushIconInfo(item)) {
-                prioritized.add(item);
-            }
-        }
-        for (Object item : original) {
-            if (!isMiPushIconInfo(item)) {
-                prioritized.add(item);
-            }
-        }
+        prioritized.addAll(deferred);
         return prioritized;
     }
 
@@ -315,26 +329,41 @@ public final class MainHook extends XposedModule {
             return false;
         }
         try {
-            Object groupKey = findField(iconInfo.getClass(), "groupKey").get(iconInfo);
+            Field[] fields = getIconInfoFields(iconInfo.getClass());
+            Object groupKey = fields[0] == null ? null : fields[0].get(iconInfo);
             if (groupKey instanceof String
                     && ((String) groupKey).startsWith(SOURCE_GROUP_PREFIX)) {
                 return true;
             }
-            Object notificationKey = null;
-            try {
-                notificationKey = findField(iconInfo.getClass(), "key").get(iconInfo);
-            } catch (Throwable ignored) {
-                try {
-                    notificationKey = findField(iconInfo.getClass(), "notificationKey")
-                            .get(iconInfo);
-                } catch (Throwable ignoredAgain) {
-                    // This SystemUI model does not expose the notification key.
-                }
-            }
+            Object notificationKey = fields[1] == null ? null : fields[1].get(iconInfo);
             return notificationKey instanceof String
                     && isAppGroupSummaryKey((String) notificationKey);
         } catch (Throwable ignored) {
             return false;
+        }
+    }
+
+    private static synchronized Field[] getIconInfoFields(Class<?> type) {
+        Field[] fields = iconInfoFields.get(type);
+        if (fields == null) {
+            Field key = optionalIconInfoField(type, "notifKey");
+            if (key == null) {
+                key = optionalIconInfoField(type, "key");
+            }
+            if (key == null) {
+                key = optionalIconInfoField(type, "notificationKey");
+            }
+            fields = new Field[]{optionalIconInfoField(type, "groupKey"), key};
+            iconInfoFields.put(type, fields);
+        }
+        return fields;
+    }
+
+    private static Field optionalIconInfoField(Class<?> type, String name) {
+        try {
+            return findField(type, name);
+        } catch (NoSuchFieldException ignored) {
+            return null;
         }
     }
 
@@ -363,18 +392,19 @@ public final class MainHook extends XposedModule {
         if (TextUtils.isEmpty(notificationKey)) {
             return false;
         }
-        String[] parts = notificationKey.split("\\|", -1);
-        for (String part : parts) {
-            try {
-                int id = Integer.parseInt(part);
-                if (isAppGroupSummaryId(id)) {
-                    return true;
-                }
-            } catch (NumberFormatException ignored) {
-                // User/package/tag fields are not numeric.
-            }
+        // StatusBarNotification key starts with user|package|id|tag|uid.
+        int userEnd = notificationKey.indexOf('|');
+        int packageEnd = userEnd < 0 ? -1 : notificationKey.indexOf('|', userEnd + 1);
+        int idEnd = packageEnd < 0 ? -1 : notificationKey.indexOf('|', packageEnd + 1);
+        if (idEnd < 0) {
+            return false;
         }
-        return false;
+        try {
+            return isAppGroupSummaryId(Integer.parseInt(
+                    notificationKey.substring(packageEnd + 1, idEnd)));
+        } catch (NumberFormatException ignored) {
+            return false;
+        }
     }
 
     private synchronized void installServerHooks(ClassLoader classLoader) {
@@ -1609,10 +1639,14 @@ public final class MainHook extends XposedModule {
     }
 
     private void log(int priority, String message) {
-        log(priority, TAG, message);
+        if (debugLogging || priority >= Log.WARN) {
+            log(priority, TAG, message);
+        }
     }
 
     private void log(int priority, String message, Throwable throwable) {
-        log(priority, TAG, message, throwable);
+        if (debugLogging || priority >= Log.WARN) {
+            log(priority, TAG, message, throwable);
+        }
     }
 }

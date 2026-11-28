@@ -1,0 +1,6 @@
+<resources>
+    <style name="ModuleTheme" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:colorAccent">#1565C0</item>
+        <item name="android:windowBackground">@color/page</item>
+    </style>
+</resources>
