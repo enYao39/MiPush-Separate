@@ -1,16 +1,15 @@
 package com.enyao.mipushseparate;
 
 import android.app.Notification;
-import android.content.Context;
 import android.content.SharedPreferences;
-import android.content.pm.ApplicationInfo;
-import android.content.pm.PackageManager;
 import android.graphics.drawable.Icon;
 import android.os.Bundle;
+import android.os.SystemClock;
 import android.service.notification.StatusBarNotification;
 import android.text.TextUtils;
 import android.util.ArrayMap;
 import android.util.Log;
+import android.widget.ImageView;
 
 import java.util.ArrayList;
 import java.lang.reflect.Constructor;
@@ -23,9 +22,12 @@ import java.util.ArrayDeque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedModule;
@@ -54,8 +56,14 @@ public final class MainHook extends XposedModule {
             "mipushseparate.test_notification";
     private static final String SOURCE_GROUP_PREFIX = "mipushseparate:";
     private static final int APP_GROUP_SUMMARY_ID_PREFIX = 0x5a000000;
+    private static final int FLAG_AUTOGROUP_SUMMARY = 0x400;
+    private static final long SUMMARY_REQUEST_WINDOW_MS = 3000;
 
     private boolean serverHooksInstalled;
+    private static final Map<Class<?>, Map<String, List<Method>>> CALLBACK_METHODS =
+            new ConcurrentHashMap<>();
+    private static final Map<Class<?>, Optional<Method>> GET_SBN_METHODS =
+            new ConcurrentHashMap<>();
     private SharedPreferences loggingPreferences;
     private volatile boolean debugLogging;
     private final SharedPreferences.OnSharedPreferenceChangeListener loggingListener =
@@ -63,10 +71,9 @@ public final class MainHook extends XposedModule {
                     preferences.getBoolean(ModuleApplication.DEBUG_LOGGING, false);
     private boolean systemUiHooksInstalled;
     private final Map<String, SourceGroupState> sourceGroups = new HashMap<>();
-    private final Map<String, Icon> sourceAppIcons = new HashMap<>();
-    private final Set<String> sourceAppIconMisses = new HashSet<>();
-    private final Map<String, String> sourceIconOwners = new HashMap<>();
+    private final Map<String, IconSource> iconSources = new LinkedHashMap<>();
     private static final Map<Class<?>, Field[]> iconInfoFields = new HashMap<>();
+    private final ThreadLocal<AggregateMembers> aggregateMembers = new ThreadLocal<>();
     private final ThreadLocal<ArrayDeque<AppSummaryCandidate>> appSummaryCandidates =
             ThreadLocal.withInitial(ArrayDeque::new);
 
@@ -152,145 +159,175 @@ public final class MainHook extends XposedModule {
         }
     }
 
-    /**
-     * Android 16's StatusBarNotificationIconsInteractor removes duplicate status-bar icons by
-     * comparing Icon.toString(). XMSF uses the same package/icon for delegated MiPush records, so
-     * different target apps otherwise collapse to one entry before NotificationIconsViewData is
-     * constructed. Give each source group the installed target app's launcher icon at this later
-     * SystemUI model boundary. This makes the normal status bar see distinct Icon identities while
-     * leaving all non-MiPush notifications untouched.
-     */
-    private void installSourceIconHook(ClassLoader classLoader) {
-        Class<?> iconModel = findClassIfExists(
-                "com.android.systemui.statusbar.notification.icon.domain.interactor"
-                        + ".ActiveNotificationIconModel",
-                classLoader);
-        if (iconModel == null) {
-            log(Log.WARN, "ActiveNotificationIconModel not found; no source icon hook");
-            return;
-        }
 
-        for (Constructor<?> constructor : iconModel.getDeclaredConstructors()) {
-            Class<?>[] parameterTypes = constructor.getParameterTypes();
-            if (parameterTypes.length != 6
-                    || parameterTypes[0] != String.class
-                    || parameterTypes[1] != String.class
-                    || parameterTypes[2] != Icon.class
-                    || parameterTypes[3] != Icon.class
-                    || parameterTypes[4] != Icon.class
-                    || parameterTypes[5] != boolean.class) {
+    private void installSourceIconHook(ClassLoader loader) throws ReflectiveOperationException {
+        String domain = "com.android.systemui.statusbar.notification.icon.domain.interactor.";
+        Class<?> combine = Class.forName(
+                domain + "StatusBarNotificationIconsInteractor$statusBarNotifs$2", false, loader);
+        Class<?> model = Class.forName(domain + "ActiveNotificationIconModel", false, loader);
+        Field candidatesField = findField(combine, "L$0");
+        Field hiddenKeysField = findField(combine, "L$1");
+        Field keyField = findField(model, "notifKey");
+        Field iconField = findField(model, "statusBarIcon");
+        Method filter = combine.getDeclaredMethod("invokeSuspend", Object.class);
+        Constructor<?> copy = model.getDeclaredConstructor(String.class, String.class,
+                Icon.class, Icon.class, Icon.class, boolean.class);
+        Field groupField = findField(model, "groupKey");
+        Field shelfField = findField(model, "shelfIcon");
+        Field aodField = findField(model, "aodIcon");
+        Field ambientField = findField(model, "isAmbient");
+
+        Class<?> iconManager = Class.forName(
+                "com.android.systemui.statusbar.notification.icon.IconManager", false, loader);
+        for (Method method : iconManager.getDeclaredMethods()) {
+            Class<?>[] types = method.getParameterTypes();
+            if (!"setIcon".equals(method.getName()) || types.length != 6
+                    || !ImageView.class.isAssignableFrom(types[2])) {
                 continue;
             }
-            try {
-                deoptimize(constructor);
-                hook(constructor)
-                        .setPriority(XposedInterface.PRIORITY_DEFAULT)
-                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                        .intercept(chain -> {
-                            List<Object> args = chain.getArgs();
-                            if (args.size() >= 6 && args.get(1) instanceof String) {
-                                // The constructor's Java arguments are key, groupKey,
-                                // shelfIcon, statusBarIcon, aodIcon, isAmbient. The
-                                // groupKey is therefore argument 1, not argument 0.
-                                String groupKey = (String) args.get(1);
-                                String notificationKey = args.get(0) instanceof String
-                                        ? (String) args.get(0) : null;
-                                String sourcePackage = sourcePackageForIcon(
-                                        groupKey, notificationKey);
-                                if (sourcePackage != null) {
-                                    Icon original = (Icon) args.get(3);
-                                    Icon replacement = chooseSourceIcon(sourcePackage, original);
-                                    if (replacement != null && replacement != original) {
-                                        Object[] replacementArgs = args.toArray();
-                                        // ActiveNotificationIconModel order is:
-                                        // key, groupKey, shelfIcon, statusBarIcon, aodIcon,
-                                        // isAmbient. Use the same target icon for all surfaces.
-                                        replacementArgs[2] = replacement;
-                                        replacementArgs[3] = replacement;
-                                        replacementArgs[4] = replacement;
-                                        log(Log.DEBUG, "assigned source icon source="
-                                                + sourcePackage + " group=" + groupKey);
-                                        return chain.proceed(replacementArgs);
-                                    }
+            Field entrySbn = findField(types[0], "mSbn");
+            Field viewDescriptor = findField(types[2], "mIcon");
+            Field descriptorIcon = findField(types[1], "icon");
+            deoptimize(method);
+            hook(method).setPriority(XposedInterface.PRIORITY_HIGHEST)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        Object entry = chain.getArgs().get(0);
+                        StatusBarNotification sbn = (StatusBarNotification) entrySbn.get(entry);
+                        String source = getMiPushSourcePackage(sbn);
+                        Icon inherited = null;
+                        if (source != null) {
+                            ImageView view = (ImageView) chain.getArgs().get(2);
+                            String identity = sbn.getUserId() + "|" + source;
+                            if (isGroupSummary(sbn.getNotification())
+                                    && (sbn.getNotification().flags & FLAG_AUTOGROUP_SUMMARY) != 0) {
+                                inherited = findChildSmallIcon(entry, sbn, source, entrySbn);
+                                if (inherited == null && XMSF_PACKAGE.equals(sbn.getOpPkg())
+                                        && sbn.getNotification().getSmallIcon() != null
+                                        && sbn.getNotification().getSmallIcon().getType() == Icon.TYPE_BITMAP) {
+                                    inherited = sbn.getNotification().getSmallIcon();
                                 }
                             }
+                            rememberIconSource(sbn.getKey(), identity, inherited, null);
+                            Object result = chain.proceed();
+                            if (!isGroupSummary(sbn.getNotification()) && view != null) {
+                                Object descriptor = viewDescriptor.get(view);
+                                if (descriptor != null) {
+                                    rememberIconSource(sbn.getKey(), identity, null,
+                                            (Icon) descriptorIcon.get(descriptor));
+                                }
+                            }
+                            if (inherited != null) {
+                                try {
+                                    view.setImageIcon(inherited);
+                                } catch (RuntimeException error) {
+                                    log(Log.WARN, "could not apply grouped child icon", error);
+                                }
+                            }
+                            return result;
+                        }
+                        return chain.proceed();
+                    });
+        }
+
+        deoptimize(filter);
+        hook(filter).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept(chain -> {
+                    Object candidates = candidatesField.get(chain.getThisObject());
+                    Object hidden = hiddenKeysField.get(chain.getThisObject());
+                    if (!(candidates instanceof Set<?>) || !(hidden instanceof Set<?>)) {
+                        return chain.proceed();
+                    }
+                    boolean hasMiPush = false;
+                    for (Object candidate : (Set<?>) candidates) {
+                        if (!model.isInstance(candidate)) {
                             return chain.proceed();
-                        });
-                log(Log.DEBUG, "hooked SystemUI ActiveNotificationIconModel#" + constructor);
-            } catch (Throwable throwable) {
-                log(Log.WARN, "failed to hook SystemUI source icon constructor", throwable);
-            }
-        }
+                        }
+                        String key = (String) keyField.get(candidate);
+                        if (lookupIconSource(key) != null && !((Set<?>) hidden).contains(key)
+                                && iconField.get(candidate) != null) {
+                            hasMiPush = true;
+                            break;
+                        }
+                    }
+                    if (!hasMiPush) {
+                        return chain.proceed();
+                    }
+                    Set<Object> visible = new LinkedHashSet<>();
+                    Set<String> seen = new HashSet<>();
+                    for (Object candidate : (Set<?>) candidates) {
+                        if (!model.isInstance(candidate)) {
+                            return chain.proceed();
+                        }
+                        String key = (String) keyField.get(candidate);
+                        Icon icon = (Icon) iconField.get(candidate);
+                        if (icon == null || ((Set<?>) hidden).contains(key)) {
+                            continue;
+                        }
+                        IconSource source = lookupIconSource(key);
+                        String identity = source == null
+                                ? "icon|" + icon : "mipush|" + source.identity;
+                        if (seen.add(identity)) {
+                            if (source != null && source.inherited != null) {
+                                // Construct a fresh model so the upstream flow's state is intact.
+                                visible.add(copy.newInstance(key, groupField.get(candidate),
+                                        shelfField.get(candidate), source.inherited,
+                                        aodField.get(candidate), ambientField.get(candidate)));
+                            } else {
+                                visible.add(candidate);
+                            }
+                        }
+                    }
+                    return visible;
+                });
     }
 
-    /**
-     * Preserve the push's own smallIcon whenever it is source-specific. The upstream status-bar
-     * interactor deduplicates icons by Icon.toString(), so only a genuinely shared icon needs a
-     * fallback identity. A target launcher resource is used for that collision only; it is not the
-     * normal icon path.
-     */
-    private synchronized Icon chooseSourceIcon(String sourcePackage, Icon original) {
-        if (original == null || TextUtils.isEmpty(sourcePackage)) {
-            return original;
-        }
-
-        String signature = original.toString();
-        String owner = sourceIconOwners.get(signature);
-        if (owner == null || owner.equals(sourcePackage)) {
-            sourceIconOwners.put(signature, sourcePackage);
-            if (owner == null) {
-                log(Log.DEBUG, "kept MiPush push smallIcon source=" + sourcePackage
-                        + " icon=" + signature);
+    private Icon findChildSmallIcon(Object entry, StatusBarNotification summary, String source,
+            Field entrySbn) throws IllegalAccessException {
+        Object parent = invokeNoArg(invokeNoArg(entry, "getAttachState"), "getParent");
+        Object children = invokeNoArg(parent, "getChildren");
+        StatusBarNotification newest = null;
+        if (children instanceof Iterable<?>) {
+            for (Object childEntry : (Iterable<?>) children) {
+                if (!entrySbn.getDeclaringClass().isInstance(childEntry)) {
+                    continue;
+                }
+                StatusBarNotification child = (StatusBarNotification) entrySbn.get(childEntry);
+                if (sameGroup(summary, child) && isEligibleIconChild(summary, child, source)
+                        && (newest == null || child.getPostTime() > newest.getPostTime())) {
+                    newest = child;
+                }
             }
-            return original;
         }
-
-        // Two target apps have supplied the same Icon identity (usually XMSF's generic resource).
-        // Keep the original for the first source and disambiguate only the later source so the
-        // status-bar flow can retain both entries. The visual fallback is target-specific.
-        Icon fallback = getSourceAppIcon(sourcePackage, original);
-        if (fallback != original) {
-            log(Log.INFO, "disambiguated shared MiPush push smallIcon firstSource=" + owner
-                    + " secondSource=" + sourcePackage);
+        if (newest == null) {
+            return null;
         }
-        return fallback;
+        IconSource known = lookupIconSource(newest.getKey());
+        return known != null && known.rendered != null
+                ? known.rendered : newest.getNotification().getSmallIcon();
     }
 
-    private synchronized Icon getSourceAppIcon(String sourcePackage, Icon fallback) {
-        if (TextUtils.isEmpty(sourcePackage)) {
-            return fallback;
+    private synchronized void rememberIconSource(String key, String identity, Icon inherited,
+            Icon rendered) {
+        if (iconSources.size() >= 256 && !iconSources.containsKey(key)) {
+            iconSources.remove(iconSources.keySet().iterator().next());
         }
-        Icon cached = sourceAppIcons.get(sourcePackage);
-        if (cached != null) {
-            return cached;
-        }
-        if (sourceAppIconMisses.contains(sourcePackage)) {
-            return fallback;
-        }
+        iconSources.put(key, new IconSource(identity, inherited, rendered));
+    }
 
-        try {
-            Class<?> activityThread = Class.forName("android.app.ActivityThread");
-            Method currentApplication = activityThread.getDeclaredMethod("currentApplication");
-            currentApplication.setAccessible(true);
-            Object application = currentApplication.invoke(null);
-            if (!(application instanceof Context)) {
-                throw new IllegalStateException("SystemUI application is unavailable");
-            }
-            PackageManager packageManager = ((Context) application).getPackageManager();
-            ApplicationInfo applicationInfo = packageManager.getApplicationInfo(sourcePackage, 0);
-            if (applicationInfo.icon == 0) {
-                throw new IllegalStateException("target application has no icon");
-            }
-            Icon sourceIcon = Icon.createWithResource(sourcePackage, applicationInfo.icon);
-            sourceAppIcons.put(sourcePackage, sourceIcon);
-            log(Log.INFO, "resolved source launcher icon source=" + sourcePackage
-                    + " resId=0x" + Integer.toHexString(applicationInfo.icon));
-            return sourceIcon;
-        } catch (Throwable throwable) {
-            sourceAppIconMisses.add(sourcePackage);
-            log(Log.DEBUG, "source launcher icon unavailable source=" + sourcePackage,
-                    throwable);
-            return fallback;
+    private synchronized IconSource lookupIconSource(String key) {
+        return iconSources.get(key);
+    }
+
+    private static final class IconSource {
+        final String identity;
+        final Icon inherited;
+        final Icon rendered;
+
+        IconSource(String identity, Icon inherited, Icon rendered) {
+            this.identity = identity;
+            this.inherited = inherited;
+            this.rendered = rendered;
         }
     }
 
@@ -367,26 +404,6 @@ public final class MainHook extends XposedModule {
         }
     }
 
-    private static String sourcePackageForIcon(String groupKey, String notificationKey) {
-        if (TextUtils.isEmpty(groupKey)) {
-            return null;
-        }
-        if (groupKey.startsWith(SOURCE_GROUP_PREFIX)) {
-            return groupKey.substring(SOURCE_GROUP_PREFIX.length());
-        }
-        // App-group summaries use the original group key but carry our private summary-id
-        // marker in their StatusBarNotification key. For the common MiPush convention where
-        // the app group is the target package, PackageManager validation happens in
-        // getSourceAppIcon(); arbitrary app groups are left visually untouched if validation
-        // fails.
-        if (!isAppGroupSummaryKey(notificationKey)) {
-            return null;
-        }
-        int groupMarker = groupKey.lastIndexOf("|g:");
-        return groupMarker >= 0 && groupMarker + 3 < groupKey.length()
-                ? groupKey.substring(groupMarker + 3)
-                : groupKey;
-    }
 
     private static boolean isAppGroupSummaryKey(String notificationKey) {
         if (TextUtils.isEmpty(notificationKey)) {
@@ -423,22 +440,23 @@ public final class MainHook extends XposedModule {
 
             installSparseAppGroupProtection(groupHelper);
             installAppGroupSummaryConstructorRepair(classLoader);
+            installAggregateMembersHook(groupHelper);
 
             hookMethodsByName(groupHelper, "onNotificationPosted", chain -> {
                 Object record = findNotificationRecord(chain.getArgs());
                 StatusBarNotification sbn = extractSbn(record);
+                if (sbn != null && isGroupSummary(sbn.getNotification())) {
+                    Object result = chain.proceed();
+                    updateOwnedSummaryState(sbn, true);
+                    return result;
+                }
                 String sourcePackage = getMiPushSourcePackage(sbn);
-                if (sourcePackage == null) {
+                if (!usesSharedPublisher(sbn, sourcePackage)) {
                     return chain.proceed();
                 }
 
-                // Android 16's forced auto-grouping path marks an already app-grouped record
-                // silent and installs an override group/ranking adjustment. Add only a summary
-                // in the sender's original group; never move the child through addAutoGroup().
-                // The original GroupHelper path still handles the app-grouped child.
                 if (isAlreadyAppGrouped(sbn)) {
-                    ensureAppGroupSummary(
-                            chain.getThisObject(), record, sourcePackage);
+                    rememberOwnedChild(sbn, sourcePackage, record);
                     return chain.proceed();
                 }
 
@@ -457,7 +475,7 @@ public final class MainHook extends XposedModule {
 
             hookMethodsByName(groupHelper, "onNotificationRemoved", chain -> {
                 Object record = findNotificationRecord(chain.getArgs());
-                resetAppGroupSummaryState(record);
+                observeSummaryRemoval(record);
                 String sourcePackage = getMiPushSourcePackage(extractSbn(record));
                 if (sourcePackage != null) {
                     handleSourceRemoved(chain.getThisObject(), record, sourcePackage);
@@ -468,23 +486,41 @@ public final class MainHook extends XposedModule {
                 return chain.proceed();
             });
 
-            // Android 16 has a delayed force-grouping pass for app-defined groups without a
-            // summary. Its aggregate key is based on packageName, so skipping it avoids a later
-            // shared XMSF bucket after this hook has created the source-specific summary.
             hookMethodsByName(groupHelper, "onNotificationPostedWithDelay", chain -> {
-                Object record = findNotificationRecord(chain.getArgs());
-                if (getMiPushSourcePackage(extractSbn(record)) == null) {
+                List<?> args = chain.getArgs();
+                Object record = findNotificationRecord(args);
+                StatusBarNotification sbn = extractSbn(record);
+                String source = getMiPushSourcePackage(sbn);
+                if (!usesSharedPublisher(sbn, source)
+                        || isGroupSummary(sbn.getNotification())
+                        || args.size() != 3 || !(args.get(1) instanceof List<?>)
+                        || !(args.get(2) instanceof Map<?, ?>)) {
                     return chain.proceed();
                 }
-                StatusBarNotification sbn = extractSbn(record);
-                if (isAlreadyAppGrouped(sbn)) {
-                    log(Log.DEBUG, "skipped delayed force-grouping already app-grouped source="
-                            + getMiPushSourcePackage(sbn));
-                } else {
-                    log(Log.DEBUG, "skipped delayed force-grouping keyHash="
-                            + hashForLog(notificationKey(record)));
+                String group = sbn.getGroupKey();
+                StatusBarNotification summary = extractSbn(((Map<?, ?>) args.get(2)).get(group));
+                boolean appGrouped = isAlreadyAppGrouped(sbn);
+                if (summary == null) {
+                    if (appGrouped && XMSF_PACKAGE.equals(sbn.getPackageName())
+                            && sbn.getOverrideGroupKey() == null
+                            && hasOnlySourceChildren((List<?>) args.get(1), sbn, source)) {
+                        if (ensureAppGroupSummary(chain.getThisObject(), record, source)) {
+                            for (Object child : (List<?>) args.get(1)) {
+                                StatusBarNotification childSbn = extractSbn(child);
+                                if (sameGroup(sbn, childSbn)) {
+                                    rememberOwnedChild(childSbn, source, child);
+                                }
+                            }
+                            // The requested summary is queued. Do not run the missing-summary
+                            // aggregation branch on the same snapshot that caused the request.
+                            return defaultValue(returnType(chain.getExecutable()));
+                        }
+                    }
+                    return chain.proceed();
                 }
-                return defaultValue(returnType(chain.getExecutable()));
+                String stateGroup = appGrouped ? group : SOURCE_GROUP_PREFIX + source;
+                return ownsActiveSummary(sbn, source, stateGroup, summary)
+                        ? defaultValue(returnType(chain.getExecutable())) : chain.proceed();
             });
 
             Class<?> nms = findClassIfExists(
@@ -498,6 +534,57 @@ public final class MainHook extends XposedModule {
             log(Log.INFO, "installed system_server hooks");
         } catch (Throwable throwable) {
             log(Log.ERROR, "system_server hook installation failed", throwable);
+        }
+    }
+
+    private static boolean usesSharedPublisher(StatusBarNotification sbn, String source) {
+        return source != null && sbn != null
+                && (XMSF_PACKAGE.equals(sbn.getPackageName())
+                    || (MODULE_PACKAGE.equals(sbn.getPackageName())
+                        && isModuleTestNotification(sbn.getNotification())));
+    }
+
+    private static boolean sameGroup(StatusBarNotification child, StatusBarNotification other) {
+        return other != null && child.getUserId() == other.getUserId()
+                && child.getPackageName().equals(other.getPackageName())
+                && TextUtils.equals(child.getGroupKey(), other.getGroupKey());
+    }
+
+    private static boolean hasOnlySourceChildren(
+            List<?> active, StatusBarNotification trigger, String source) {
+        boolean foundTrigger = false;
+        int children = 0;
+        for (Object record : active) {
+            StatusBarNotification sbn = extractSbn(record);
+            if (!sameGroup(trigger, sbn)) {
+                continue;
+            }
+            if (isGroupSummary(sbn.getNotification())
+                    || !source.equals(getMiPushSourcePackage(sbn))) {
+                return false;
+            }
+            foundTrigger |= trigger.getKey().equals(sbn.getKey());
+            children++;
+        }
+        return foundTrigger && children >= 2;
+    }
+
+    private synchronized boolean ownsActiveSummary(StatusBarNotification child, String source,
+            String stateGroup, StatusBarNotification summary) {
+        SourceGroupState state = sourceGroups.get(sourceGroupId(child, source, stateGroup));
+        return state != null && sameGroup(child, summary)
+                && state.summaryId == summary.getId()
+                && isGroupSummary(summary.getNotification());
+    }
+
+    private synchronized void rememberOwnedChild(
+            StatusBarNotification child, String source, Object record) {
+        if (isGroupSummary(child.getNotification())) {
+            return;
+        }
+        SourceGroupState state = sourceGroups.get(sourceGroupId(child, source, child.getGroupKey()));
+        if (state != null) {
+            state.records.put(child.getKey(), record);
         }
     }
 
@@ -568,6 +655,15 @@ public final class MainHook extends XposedModule {
             return result;
         }
 
+        Map<String, List<Object>> recordsByGroup = new HashMap<>();
+        for (Object record : activeRecords) {
+            StatusBarNotification sbn = extractSbn(record);
+            if (sbn != null && sparse.containsKey(sbn.getGroupKey())) {
+                recordsByGroup.computeIfAbsent(sbn.getGroupKey(), key -> new ArrayList<>())
+                        .add(record);
+            }
+        }
+        boolean diagnostic = debugLogging;
         ArrayMap<Object, Object> filtered = new ArrayMap<>(sparse.size());
         int removed = 0;
         String removedGroupHash = "none";
@@ -577,11 +673,14 @@ public final class MainHook extends XposedModule {
             Object groupKey = sparse.keyAt(i);
             Object candidateRecord = sparse.valueAt(i);
             SparseSummaryMatch match = verifySparseSummaryCandidate(
-                    groupKey, candidateRecord, activeRecords);
+                    groupKey, candidateRecord, recordsByGroup.get(groupKey), diagnostic);
             if (match == null) {
                 filtered.put(groupKey, candidateRecord);
             } else {
                 removed++;
+                if (!diagnostic) {
+                    continue;
+                }
                 removedGroupHash = sha256Hash8(String.valueOf(groupKey));
                 removedSummaryId = match.summary.getId();
                 removedChildCount += match.childCount;
@@ -597,6 +696,9 @@ public final class MainHook extends XposedModule {
         if (removed == 0) {
             return result;
         }
+        if (!diagnostic) {
+            return filtered;
+        }
         log(Log.INFO, "SPARSE_PROTECTION_APPLIED before_size=" + sparse.size()
                 + " after_size=" + filtered.size()
                 + " removed_groups=" + removed
@@ -607,8 +709,8 @@ public final class MainHook extends XposedModule {
     }
 
     private SparseSummaryMatch verifySparseSummaryCandidate(
-            Object key, Object summaryRecord, List<?> activeRecords) {
-        if (!(key instanceof String) || summaryRecord == null) {
+            Object key, Object summaryRecord, List<?> activeRecords, boolean diagnostic) {
+        if (!(key instanceof String) || summaryRecord == null || activeRecords == null) {
             return null;
         }
         StatusBarNotification summarySbn = extractSbn(summaryRecord);
@@ -676,6 +778,9 @@ public final class MainHook extends XposedModule {
                 || matchedSourcePackage == null) {
             return null;
         }
+        if (!diagnostic) {
+            return new SparseSummaryMatch(summarySbn, activeChildren, null, null, null, null);
+        }
         IconSummary icon = safeIconSummary(summaryNotification.getSmallIcon());
         return new SparseSummaryMatch(summarySbn, activeChildren, icon.type, icon.source,
                 icon.resourceId, icon.hash);
@@ -690,6 +795,7 @@ public final class MainHook extends XposedModule {
             return;
         }
         int createCount = hookCreateAutoGroupSummary(nms);
+        installSummaryIconUpdateHook(nms);
         int constructorCount = hookSummarySbnConstructors(sbnClass);
         log(createCount > 0 && constructorCount > 0 ? Log.INFO : Log.WARN,
                 "APP_GROUP_SUMMARY_REPAIR_READY ready="
@@ -737,6 +843,9 @@ public final class MainHook extends XposedModule {
                         }
                         try {
                             Object result = chain.proceed();
+                            if (result != null && candidate == null) {
+                                inheritDelegatedSummaryIcon(chain.getThisObject(), chain.getArgs(), result);
+                            }
                             if (candidate != null && result != null) {
                                 try {
                                     verifyConstructedAppSummary(result, candidate);
@@ -767,6 +876,163 @@ public final class MainHook extends XposedModule {
                     + error.getClass().getSimpleName());
             return 0;
         }
+    }
+
+    private void inheritDelegatedSummaryIcon(Object nms, List<?> args, Object record) {
+        StatusBarNotification summary = extractSbn(record);
+        if (summary == null || !XMSF_PACKAGE.equals(summary.getOpPkg())
+                || XMSF_PACKAGE.equals(summary.getPackageName())
+                || !isGroupSummary(summary.getNotification())
+                || args.size() < 3 || !(args.get(2) instanceof String)) {
+            return;
+        }
+        try {
+            Object records = findField(nms.getClass(), "mNotificationsByKey").get(nms);
+            StatusBarNotification trigger = extractSbn(findTriggerRecord(nms, (String) args.get(2)));
+            Icon icon = newestChildIcon(summary, records, args.get(3), trigger);
+            if (icon != null) {
+                findField(Notification.class, "mSmallIcon").set(summary.getNotification(), icon);
+            }
+        } catch (ReflectiveOperationException | RuntimeException error) {
+            log(Log.WARN, "could not inherit delegated summary icon", error);
+        }
+    }
+
+    private void installAggregateMembersHook(Class<?> groupHelper) {
+        try {
+            Class<?> groupKey = Class.forName(groupHelper.getName() + "$FullyQualifiedGroupKey",
+                    false, groupHelper.getClassLoader());
+            Method update = groupHelper.getDeclaredMethod("updateAggregateAppGroup",
+                    groupKey, String.class, boolean.class, int.class);
+            Field aggregates = findField(groupHelper, "mAggregatedNotifications");
+            deoptimize(update);
+            hook(update).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        Object key = chain.getArgs().get(0);
+                        Map<?, ?> groups = (Map<?, ?>) aggregates.get(chain.getThisObject());
+                        Object group = groups.get(key);
+                        if (!(group instanceof Map<?, ?>) || ((Map<?, ?>) group).isEmpty()) {
+                            return chain.proceed();
+                        }
+                        AggregateMembers previous = aggregateMembers.get();
+                        // The map is used only during this synchronous GroupHelper call.
+                        aggregateMembers.set(new AggregateMembers(key.toString(), (Map<?, ?>) group));
+                        try {
+                            return chain.proceed();
+                        } finally {
+                            if (previous == null) {
+                                aggregateMembers.remove();
+                            } else {
+                                aggregateMembers.set(previous);
+                            }
+                        }
+                    });
+        } catch (ReflectiveOperationException | RuntimeException error) {
+            log(Log.WARN, "could not install aggregate member hook", error);
+        }
+    }
+
+    private void installSummaryIconUpdateHook(Class<?> nms) {
+        try {
+            Class<?> attributes = Class.forName(
+                    "com.android.server.notification.GroupHelper$NotificationAttributes",
+                    false, nms.getClassLoader());
+            Method update = nms.getDeclaredMethod("updateAutobundledSummaryLocked",
+                    int.class, String.class, String.class, attributes, boolean.class);
+            Field summariesField = findField(nms, "mAutobundledSummaries");
+            Field recordsField = findField(nms, "mNotificationsByKey");
+            Field iconField = findField(attributes, "icon");
+            Field flags = findField(attributes, "flags");
+            Field color = findField(attributes, "iconColor");
+            Field visibility = findField(attributes, "visibility");
+            Field alert = findField(attributes, "groupAlertBehavior");
+            Field channel = findField(attributes, "channelId");
+            Constructor<?> constructor = attributes.getDeclaredConstructor(
+                    int.class, Icon.class, int.class, int.class, int.class, String.class);
+            constructor.setAccessible(true);
+            deoptimize(update);
+            hook(update).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        List<Object> args = chain.getArgs();
+                        AggregateMembers members = aggregateMembers.get();
+                        if (members == null || !members.groupKey.equals(args.get(2))) {
+                            return chain.proceed();
+                        }
+                        Map<?, ?> summaries = (Map<?, ?>) summariesField.get(chain.getThisObject());
+                        Object groups = summaries.get(args.get(0));
+                        if (!(groups instanceof Map<?, ?>)) {
+                            return chain.proceed();
+                        }
+                        Object summaryKey = ((Map<?, ?>) groups).get(args.get(2));
+                        if (summaryKey == null) {
+                            return chain.proceed();
+                        }
+                        Object records = recordsField.get(chain.getThisObject());
+                        if (!(records instanceof Map<?, ?>)) {
+                            return chain.proceed();
+                        }
+                        StatusBarNotification summary = extractSbn(((Map<?, ?>) records).get(summaryKey));
+                        if (summary == null || !args.get(1).equals(summary.getPackageName())
+                                || getMiPushSourcePackage(summary) == null
+                                || !isGroupSummary(summary.getNotification())) {
+                            return chain.proceed();
+                        }
+                        Icon newest = newestChildIcon(summary, records, args.get(2), null);
+                        Object original = args.get(3);
+                        if (newest == null || newest == iconField.get(original)) {
+                            return chain.proceed();
+                        }
+                        Object[] replaced = args.toArray();
+                        replaced[3] = constructor.newInstance(flags.getInt(original), newest,
+                                color.getInt(original), visibility.getInt(original),
+                                alert.getInt(original), channel.get(original));
+                        return chain.proceed(replaced);
+                    });
+        } catch (ReflectiveOperationException | RuntimeException error) {
+            log(Log.WARN, "could not install MiPush summary icon update hook", error);
+        }
+    }
+
+    private Icon newestChildIcon(StatusBarNotification summary, Object records, Object groupKey,
+            StatusBarNotification trigger) {
+        String source = getMiPushSourcePackage(summary);
+        if (source == null) {
+            return null;
+        }
+        StatusBarNotification newest = isEligibleIconChild(summary, trigger, source) ? trigger : null;
+        AggregateMembers members = aggregateMembers.get();
+        if (members != null && members.groupKey.equals(groupKey)
+                && records instanceof Map<?, ?>) {
+            Map<?, ?> byKey = (Map<?, ?>) records;
+            for (Object key : new ArrayList<>(members.records.keySet())) {
+                StatusBarNotification child = extractSbn(byKey.get(key));
+                // GroupHelper already assigned membership, even if the SBN override is pending.
+                if (isEligibleIconChild(summary, child, source)
+                        && (newest == null || child.getPostTime() > newest.getPostTime())) {
+                    newest = child;
+                }
+            }
+        }
+        return newest == null ? null : newest.getNotification().getSmallIcon();
+    }
+
+    private static final class AggregateMembers {
+        final String groupKey;
+        final Map<?, ?> records;
+
+        AggregateMembers(String groupKey, Map<?, ?> records) {
+            this.groupKey = groupKey;
+            this.records = records;
+        }
+    }
+
+    private static boolean isEligibleIconChild(StatusBarNotification summary,
+            StatusBarNotification child, String source) {
+        return child != null && child.getUserId() == summary.getUserId()
+                && summary.getPackageName().equals(child.getPackageName())
+                && child.getNotification() != null && !isGroupSummary(child.getNotification())
+                && child.getNotification().getSmallIcon() != null
+                && source.equals(getMiPushSourcePackage(child));
     }
 
     private int hookSummarySbnConstructors(Class<?> sbnClass) {
@@ -835,16 +1101,16 @@ public final class MainHook extends XposedModule {
                                         ? (StatusBarNotification) chain.getThisObject() : null;
                                 boolean verified = candidate.verify(sbn);
                                 candidate.constructorVerified = verified;
-                                candidate.constructedKeyHash = sbn == null
-                                        ? "none" : sha256Hash8(sbn.getKey());
-                                log(Log.INFO, (verified ? "APP_GROUP_SUMMARY_REWRITTEN"
+                                candidate.constructedKey = sbn == null ? null : sbn.getKey();
+                                if (debugLogging || !verified) {
+                                    log(verified ? Log.INFO : Log.WARN,
+                                        (verified ? "APP_GROUP_SUMMARY_REWRITTEN"
                                         : "APP_GROUP_SUMMARY_REWRITE_VERIFY_FAILED")
                                         + " summary_id=" + candidate.summaryId
-                                        + " logical_group_hash=" + sha256Hash8(candidate.logicalGroup)
-                                        + " effective_group_hash=" + sha256Hash8(candidate.effectiveGroup)
                                         + " override_null=" + (sbn != null
                                         && sbn.getOverrideGroupKey() == null)
                                         + " key_stable=" + verified);
+                                }
                             } catch (Throwable error) {
                                 candidate.constructorVerified = false;
                                 log(Log.WARN, "APP_GROUP_SUMMARY_REWRITE_OBSERVE_FAILED exception="
@@ -874,6 +1140,23 @@ public final class MainHook extends XposedModule {
         }
         String triggeringKey = (String) args.get(2);
         String effectiveGroup = (String) args.get(3);
+        Object trigger = findTriggerRecord(nms, triggeringKey);
+        StatusBarNotification child = extractSbn(trigger);
+        Notification notification = child == null ? null : child.getNotification();
+        String logicalGroup = notification == null ? null : notification.getGroup();
+        if (child == null || notification == null || isGroupSummary(notification)
+                || !XMSF_PACKAGE.equals(child.getPackageName())
+                || TextUtils.isEmpty(logicalGroup)
+                || !effectiveGroup.equals(child.getGroupKey())
+                || !effectiveGroup.endsWith("|g:" + logicalGroup)
+                || logicalGroup.equals(effectiveGroup)) {
+            return null;
+        }
+        return new AppSummaryCandidate((Integer) args.get(0), summaryId, triggeringKey,
+                effectiveGroup, logicalGroup);
+    }
+
+    private static Object findTriggerRecord(Object nms, String triggeringKey) {
         Object recordMap = null;
         try {
             recordMap = findField(nms.getClass(), "mNotificationsByKey").get(nms);
@@ -901,19 +1184,7 @@ public final class MainHook extends XposedModule {
                 if (trigger != null) break;
             }
         }
-        StatusBarNotification child = extractSbn(trigger);
-        Notification notification = child == null ? null : child.getNotification();
-        String logicalGroup = notification == null ? null : notification.getGroup();
-        if (child == null || notification == null || isGroupSummary(notification)
-                || !XMSF_PACKAGE.equals(child.getPackageName())
-                || TextUtils.isEmpty(logicalGroup)
-                || !effectiveGroup.equals(child.getGroupKey())
-                || !effectiveGroup.endsWith("|g:" + logicalGroup)
-                || logicalGroup.equals(effectiveGroup)) {
-            return null;
-        }
-        return new AppSummaryCandidate((Integer) args.get(0), summaryId, triggeringKey,
-                effectiveGroup, logicalGroup);
+        return trigger;
     }
 
     private void verifyConstructedAppSummary(Object record, AppSummaryCandidate candidate) {
@@ -922,10 +1193,16 @@ public final class MainHook extends XposedModule {
         try {
             verified = candidate.constructorVerified && candidate.verify(sbn)
                     && sbn != null
-                    && candidate.constructedKeyHash.equals(sha256Hash8(sbn.getKey()));
+                    && TextUtils.equals(candidate.constructedKey, sbn.getKey());
         } catch (Throwable error) {
             log(Log.WARN, "APP_GROUP_SUMMARY_REPAIR_OBSERVE_FAILED exception="
                     + error.getClass().getSimpleName());
+        }
+        if (!debugLogging) {
+            if (!verified) {
+                log(Log.WARN, "APP_GROUP_SUMMARY_REPAIR_SKIPPED summary_id=" + candidate.summaryId);
+            }
+            return;
         }
         IconSummary icon = safeIconSummary(sbn == null || sbn.getNotification() == null
                 ? null : sbn.getNotification().getSmallIcon());
@@ -934,7 +1211,7 @@ public final class MainHook extends XposedModule {
                 + " summary_id=" + candidate.summaryId
                 + " verified=" + verified
                 + " key_stable=" + (sbn != null
-                && candidate.constructedKeyHash.equals(sha256Hash8(sbn.getKey())))
+                && TextUtils.equals(candidate.constructedKey, sbn.getKey()))
                 + " icon_type=" + icon.type
                 + " icon_source=" + icon.source
                 + " icon_res_id=" + icon.resourceId
@@ -984,7 +1261,7 @@ public final class MainHook extends XposedModule {
         final String effectiveGroup;
         final String logicalGroup;
         boolean constructorVerified;
-        String constructedKeyHash = "none";
+        String constructedKey;
 
         AppSummaryCandidate(int userId, int summaryId, String triggerKey,
                 String effectiveGroup, String logicalGroup) {
@@ -1117,8 +1394,17 @@ public final class MainHook extends XposedModule {
         if (value instanceof StatusBarNotification) {
             return (StatusBarNotification) value;
         }
-        Object sbn = invokeNoArg(value, "getSbn");
-        return sbn instanceof StatusBarNotification ? (StatusBarNotification) sbn : null;
+        if (value == null) {
+            return null;
+        }
+        try {
+            Method getter = GET_SBN_METHODS.computeIfAbsent(value.getClass(),
+                    type -> Optional.ofNullable(findMethod(type, "getSbn", 0))).orElse(null);
+            Object sbn = getter == null ? null : getter.invoke(value);
+            return sbn instanceof StatusBarNotification ? (StatusBarNotification) sbn : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     private static String getMiPushSourcePackage(StatusBarNotification sbn) {
@@ -1221,10 +1507,9 @@ public final class MainHook extends XposedModule {
             sourceGroups.put(groupId, state);
         }
         state.records.put(notificationKey(record), record);
-        // Do not wait for the normal AOSP two-notification threshold.  Lunaris' status bar may
-        // expose only the newest ungrouped XMSF icon when different target apps each have one
-        // notification.  A source-specific summary from the first notification gives every
-        // target its own stable status-bar icon while still keeping later notifications together.
+        if (!state.summaryActive && state.records.size() < 2) {
+            return false;
+        }
 
         try {
             Object callback = findField(groupHelper.getClass(), "mCallback").get(groupHelper);
@@ -1233,34 +1518,38 @@ public final class MainHook extends XposedModule {
                 return false;
             }
 
-            if (!state.summaryRequested) {
-                Object attributes = createNotificationAttributes(groupHelper, firstRecord(state));
+            if (!state.summaryActive && !state.isSummaryPending()) {
+                Object attributes = createNotificationAttributes(groupHelper, record);
                 if (attributes == null) {
                     log(Log.WARN, "cannot create source summary attributes source="
                             + sourcePackage);
                     return false;
                 }
-                invokeCallback(
-                        callback,
-                        "addAutoGroupSummary",
-                        state.userId,
-                        state.packageName,
-                        notificationKey(record),
-                        state.groupName,
-                        state.summaryId,
-                        attributes);
-                state.summaryRequested = true;
+                state.requestExpiresAt = SystemClock.uptimeMillis() + SUMMARY_REQUEST_WINDOW_MS;
+                try {
+                    invokeCallback(
+                            callback,
+                            "addAutoGroupSummary",
+                            state.userId,
+                            state.packageName,
+                            notificationKey(record),
+                            state.groupName,
+                            state.summaryId,
+                            attributes);
+                } catch (Exception error) {
+                    state.requestExpiresAt = 0;
+                    throw error;
+                }
                 log(Log.DEBUG, "requested source summary source=" + sourcePackage
                         + " group=" + state.groupName);
             }
 
-            for (String key : state.records.keySet()) {
-                // Explicitly group the current record as well as older children.  AOSP normally
-                // applies the current record from the boolean return value, but on this Lunaris
-                // build the SystemUI listener can observe the notification before that override
-                // is reflected in its collection.  Setting every key here makes the server and
-                // SystemUI see the same group state before the post callback is delivered.
-                invokeCallback(callback, "addAutoGroup", key, state.groupName, true);
+            for (Map.Entry<String, Object> entry : state.records.entrySet()) {
+                StatusBarNotification child = extractSbn(entry.getValue());
+                if (entry.getValue() == record || child == null
+                        || !state.groupName.equals(child.getOverrideGroupKey())) {
+                    invokeCallback(callback, "addAutoGroup", entry.getKey(), state.groupName, true);
+                }
             }
             log(Log.DEBUG, "applied source group source=" + sourcePackage
                     + " count=" + state.records.size());
@@ -1299,7 +1588,7 @@ public final class MainHook extends XposedModule {
 
         try {
             Object callback = findField(groupHelper.getClass(), "mCallback").get(groupHelper);
-            if (callback != null) {
+            if (callback != null && (state.summaryActive || state.requestExpiresAt != 0)) {
                 invokeCallback(
                         callback,
                         "removeAutoGroupSummary",
@@ -1376,15 +1665,18 @@ public final class MainHook extends XposedModule {
                         + sourcePackage);
                 return false;
             }
-            // Posting is asynchronous, and NMS/GroupHelper can suppress a summary that is still
-            // in its canceled-summary cache. The callback deduplicates an active summary, so
-            // retry it on each child post instead of trusting our local request flag.
+            // The active summary map was empty. A recent request may still be queued.
+            state.summaryActive = false;
+            if (state.isSummaryPending()) {
+                return true;
+            }
             Object attributes = createNotificationAttributes(groupHelper, record);
             if (attributes == null) {
                 log(Log.WARN, "cannot create app-group summary attributes source="
                         + sourcePackage);
                 return false;
             }
+            state.requestExpiresAt = SystemClock.uptimeMillis() + SUMMARY_REQUEST_WINDOW_MS;
             invokeCallback(
                     callback,
                     "addAutoGroupSummary",
@@ -1394,13 +1686,13 @@ public final class MainHook extends XposedModule {
                     state.groupName,
                     state.summaryId,
                     attributes);
-            state.summaryRequested = true;
             log(Log.DEBUG, "requested app-group summary source=" + sourcePackage
                     + " groupHash=" + hashForLog(appGroup)
                     + " count=" + state.records.size()
                     + " summaryId=" + state.summaryId);
             return true;
         } catch (Throwable throwable) {
+            state.requestExpiresAt = 0;
             log(Log.WARN, "app-group summary creation failed source=" + sourcePackage,
                     throwable);
             return false;
@@ -1441,34 +1733,33 @@ public final class MainHook extends XposedModule {
                 && (notification.flags & Notification.FLAG_GROUP_SUMMARY) != 0;
     }
 
-    private synchronized void resetAppGroupSummaryState(Object record) {
+    private void observeSummaryRemoval(Object record) {
         StatusBarNotification sbn = extractSbn(record);
-        Notification notification = sbn == null ? null : sbn.getNotification();
-        if (sbn == null || notification == null || !isGroupSummary(notification)
-                || !isAppGroupSummaryId(sbn.getId())) {
+        if (sbn == null || !isGroupSummary(sbn.getNotification())) {
             return;
         }
+        updateOwnedSummaryState(sbn, false);
+    }
 
+    private synchronized void updateOwnedSummaryState(StatusBarNotification sbn, boolean active) {
+        Notification notification = sbn.getNotification();
         for (SourceGroupState state : sourceGroups.values()) {
             if (state.userId != sbn.getUserId()
                     || !state.packageName.equals(sbn.getPackageName())
                     || state.summaryId != sbn.getId()
                     || (!state.groupName.equals(sbn.getGroupKey())
-                    && !state.groupName.equals(notification.getGroup()))) {
+                    && !state.groupName.equals(notification.getGroup())
+                    && !state.groupName.equals(sbn.getOverrideGroupKey()))) {
                 continue;
             }
-            state.summaryRequested = false;
-            log(Log.DEBUG, "observed app-group summary removal groupHash="
-                    + hashForLog(state.groupName));
+            state.summaryActive = active;
+            state.requestExpiresAt = 0;
+            return;
         }
     }
 
     private static boolean isAppGroupSummaryId(int id) {
         return (id & 0xff000000) == APP_GROUP_SUMMARY_ID_PREFIX;
-    }
-
-    private static Object firstRecord(SourceGroupState state) {
-        return state.records.values().iterator().next();
     }
 
     private static Object createNotificationAttributes(Object groupHelper, Object record)
@@ -1511,22 +1802,32 @@ public final class MainHook extends XposedModule {
 
     private static Object invokeCallback(Object receiver, String name, Object... args)
             throws Exception {
-        for (Class<?> current = receiver.getClass(); current != null;
-                current = current.getSuperclass()) {
-            for (Method method : current.getDeclaredMethods()) {
-                if (!name.equals(method.getName())
-                        || method.getParameterTypes().length != args.length) {
-                    continue;
-                }
-                try {
-                    method.setAccessible(true);
-                    return method.invoke(receiver, args);
-                } catch (IllegalArgumentException ignored) {
-                    // Try another overload if the ROM changed a parameter type.
-                }
+        Class<?> type = receiver.getClass();
+        List<Method> methods = CALLBACK_METHODS
+                .computeIfAbsent(type, key -> new ConcurrentHashMap<>())
+                .computeIfAbsent(name + "/" + args.length,
+                        key -> findCallbackMethods(type, name, args.length));
+        for (Method method : methods) {
+            try {
+                return method.invoke(receiver, args);
+            } catch (IllegalArgumentException ignored) {
+                // Try another overload if the ROM changed a parameter type.
             }
         }
         throw new NoSuchMethodException(name);
+    }
+
+    private static List<Method> findCallbackMethods(Class<?> type, String name, int parameterCount) {
+        List<Method> methods = new ArrayList<>();
+        for (Class<?> current = type; current != null; current = current.getSuperclass()) {
+            for (Method method : current.getDeclaredMethods()) {
+                if (name.equals(method.getName()) && method.getParameterCount() == parameterCount) {
+                    method.setAccessible(true);
+                    methods.add(method);
+                }
+            }
+        }
+        return methods;
     }
 
     private static final class SourceGroupState {
@@ -1535,7 +1836,12 @@ public final class MainHook extends XposedModule {
         final String groupName;
         final int summaryId;
         final LinkedHashMap<String, Object> records = new LinkedHashMap<>();
-        boolean summaryRequested;
+        boolean summaryActive;
+        long requestExpiresAt;
+
+        boolean isSummaryPending() {
+            return requestExpiresAt > SystemClock.uptimeMillis();
+        }
 
         SourceGroupState(
                 int userId,

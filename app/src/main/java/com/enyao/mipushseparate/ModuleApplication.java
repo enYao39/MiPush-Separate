@@ -2,9 +2,10 @@ package com.enyao.mipushseparate;
 
 import android.app.Application;
 import android.content.SharedPreferences;
-import android.os.Handler;
-import android.os.Looper;
 import android.util.Log;
+
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 import io.github.libxposed.service.XposedService;
 import io.github.libxposed.service.XposedServiceHelper;
@@ -13,7 +14,7 @@ public final class ModuleApplication extends Application
         implements XposedServiceHelper.OnServiceListener {
     static final String LOG_PREFS = "logging";
     static final String DEBUG_LOGGING = "debug_logging";
-    private final Handler main = new Handler(Looper.getMainLooper());
+    private final ExecutorService loggingWorker = Executors.newSingleThreadExecutor();
     private XposedService service;
 
     @Override
@@ -28,12 +29,12 @@ public final class ModuleApplication extends Application
 
     void setDebugLoggingEnabled(boolean enabled) {
         settings().edit().putBoolean(DEBUG_LOGGING, enabled).apply();
-        syncLogging();
+        loggingWorker.execute(this::syncLogging);
     }
 
     @Override
     public void onServiceBind(XposedService bound) {
-        main.post(() -> {
+        loggingWorker.execute(() -> {
             service = bound;
             syncLogging();
         });
@@ -41,7 +42,7 @@ public final class ModuleApplication extends Application
 
     @Override
     public void onServiceDied(XposedService dead) {
-        main.post(() -> {
+        loggingWorker.execute(() -> {
             if (service == dead) {
                 service = null;
             }

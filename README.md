@@ -11,7 +11,7 @@ XMSF 代理发布的 MiPush 通知按真实目标应用分别分组。
 
 - 同一个目标应用的 MiPush 通知进入同一个可折叠分组。
 - 不同目标应用的 MiPush 通知进入不同分组，不会被 XMSF 的公共包级分组混合。
-- 每个来源分组拥有独立 summary，summary 默认使用该来源第一条通知的 smallIcon。
+- 每个来源分组拥有独立 summary，优先使用同组最新有效子通知的图标。
 - 收起状态栏时，SystemUI 优先展示 MiPushSeparate 来源 summary，尽量保留不同来源的图标。
 - 兼容 Android 16 中已经设置应用自定义 Notification.group 的 MiPush 通知，避免重复 forced auto-grouping 破坏静音、震动和 Heads-Up 行为。
 - 内置测试发送器，不依赖真实 MiPush 服务端即可验证同时到达和分时到达两种时序。
@@ -51,7 +51,7 @@ com.android.server.notification.GroupHelper#onNotificationPostedWithDelay
 groupKey = mipushseparate:<target-package>
 ~~~
 
-首次出现来源时，模块调用 AOSP 的自动分组 callback 创建 summary，再将该来源的所有
+同一来源有至少两条通知时，模块调用 AOSP 的自动分组 callback 创建 summary，再将该来源的所有
 通知加入同一分组。仅修改 groupKey 不会创建真正的 summary，因此不是本模块采用的方案。
 来源通知全部移除后，对应 summary 状态也会清理；延迟分组路径会阻止 Android 16 后续把
 不同来源重新合并到公共 XMSF 分组。
@@ -74,18 +74,30 @@ summary，然后放行原始 GroupHelper 流程。
 这样可以保留 Android 16 原有的声音、震动和 Heads-Up 语义，同时让已有 app group 具备
 完整的可折叠 summary topology。
 
-### SystemUI 图标
+### 上游分组与 SystemUI 图标
+
+目标应用身份发布的通知交给上游和系统处理。XMSF 本地发布的显式组先等待系统的延迟分组检查，
+已有活动摘要时沿用该摘要。Separate 只尝试为同组、同来源且缺少摘要的 XMSF 通知补摘要，
+至少需要两条活动子通知。补建请求等待发布期间跳过该组的原生延迟聚合。等待期限为 3 秒，
+超时后由后续符合条件的通知触发重试。
+构造期修正和稀疏组保护继续用于 Separate 创建的摘要。
+
+对于 XMSF 以目标包身份代发的系统自动分组，创建或更新摘要时复用同组最新有效子通知的图标。
+SystemUI 优先使用已渲染的子通知图标描述，尚未取得时使用子通知的 smallIcon。
+在已核对的 Lunaris SystemUI 图标过滤路径中，已确认的 MiPush 通知按用户和来源应用
+去重，避免不同来源的等尺寸位图被合并。没有 MiPush 候选时沿用系统过滤流程。
+系统的图标槽位限制仍然适用。
 
 模块兼容现代 SystemUI 的 NotificationIconsViewData 数据流，将
 mipushseparate: 来源 summary 排在普通通知之前，降低状态栏容量有限时旧来源图标被
 新通知长期挤出的概率。对于已存在的 app-group summary，模块只在能够通过 summary
 身份和来源关系确认时处理；无法确认时保留系统原始行为。
 
-summary 图标来自来源第一条通知的 smallIcon。这意味着：
+summary 图标来自同组最新有效子通知。这意味着：
 
 - 不同来源使用不同 smallIcon 时，状态栏可以显示不同来源图标；
 - 同一来源后续通知不会二次发布 summary；
-- 如果多个来源本来就使用同一个 XMSF 图标，系统无法凭空生成不同图标；
+- 目标图标不可读取或超过系统图标槽位时，状态栏仍可能无法同时显示所有来源；
 - smallIcon 只用于显示，不作为真实来源识别依据。
 
 ## 兼容性边界
